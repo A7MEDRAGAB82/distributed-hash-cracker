@@ -7,15 +7,8 @@ import java.util.regex.Pattern;
 public sealed interface Message {
     MessageType type();
 
-    /** Returns the complete frame, including its final LF. */
     String toWire();
 
-    /**
-     * Parses one message, with or without the final LF. A line read using
-     * BufferedReader.readLine() can be passed directly to this method.
-     *
-     * @throws IllegalArgumentException if the message is malformed
-     */
     static Message parse(String wire) {
         Objects.requireNonNull(wire, "wire");
         String line = wire.endsWith(ProtocolConstants.LINE_TERMINATOR)
@@ -74,7 +67,6 @@ public sealed interface Message {
             Objects.requireNonNull(deviceType, "deviceType");
         }
 
-        /** The registered name is also the ID used on later messages. */
         public String workerId() {
             return workerName;
         }

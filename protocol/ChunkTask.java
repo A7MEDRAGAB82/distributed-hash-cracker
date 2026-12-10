@@ -2,7 +2,6 @@ package protocol;
 
 import java.util.Objects;
 
-/** An assigned half-open range: start is included and end is excluded. */
 public record ChunkTask(long chunkId, long leaseId, long start, long end,
                         String targetHash, int length, String charset) {
     public ChunkTask {

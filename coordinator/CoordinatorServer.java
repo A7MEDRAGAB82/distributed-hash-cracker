@@ -1,0 +1,477 @@
+package coordinator;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import network.LineConnection;
+import network.TcpServer;
+import protocol.ChunkTask;
+import protocol.Message;
+import worker.KeyspaceConverter;
+
+/**
+ * Coordinator TCP server: connects {@link TcpServer} to the Phase 1 {@link ChunkQueue}.
+ *
+ * <p>Handler callbacks never close the {@code TcpServer}; they only update state, send messages and
+ * release {@code jobFinished}. The owner thread shuts the server down via {@link #stop()}/{@link #close()}.
+ *
+ * <p>The Phase 1 queue has no lease ids or owners, so this class tracks {@code chunkId -> (leaseId, session)}
+ * itself. A worker that asks for work while the queue is empty but other chunks are still in flight is
+ * "parked" (no reply yet), so a chunk requeued after another worker's disconnect is never orphaned. Parked
+ * workers are answered when a chunk is requeued or when the job finishes.
+ */
+public final class CoordinatorServer implements AutoCloseable {
+    public static final String DEFAULT_CHARSET = KeyspaceConverter.DEFAULT_CHARSET;
+    public static final int DEFAULT_LENGTH = 5;
+    public static final int DEFAULT_PORT = 5000;
+    public static final long DEFAULT_CHUNK_SIZE = 1_000_000L;
+
+    /** Final outcome of a job. */
+    public record JobResult(boolean found, String plaintext, String winnerWorkerId, long winnerChunkId,
+                            long winnerLeaseId, long elapsedMillis, long totalHashesComputed,
+                            int chunksCompleted) {
+    }
+
+    private record Lease(long leaseId, WorkerSession session) {
+    }
+
+    private record Parked(LineConnection connection, WorkerSession session) {
+    }
+
+    private final InetAddress bindAddress;
+    private final int requestedPort;
+    private final String targetHash;
+    private final int length;
+    private final String charset;
+    private final long chunkSize;
+    private final long totalKeyspace;
+
+    private final ChunkQueue queue;
+    private final Object lock = new Object();
+    private final Map<Long, Lease> leases = new HashMap<>();
+    private final Deque<Parked> parked = new ArrayDeque<>();
+    private long nextLeaseId = 1;
+
+    private final Set<LineConnection> connections = ConcurrentHashMap.newKeySet();
+    private final Map<LineConnection, WorkerSession> sessionsByConnection = new ConcurrentHashMap<>();
+    private final Map<String, WorkerSession> sessionsById = new ConcurrentHashMap<>();
+
+    private final CountDownLatch jobFinished = new CountDownLatch(1);
+    private final AtomicBoolean jobCompleted = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private volatile JobResult result;
+    private volatile TcpServer server;
+    private volatile long startNanos;
+
+    public CoordinatorServer(int port, String targetHash, int length, long chunkSize) {
+        this(null, port, targetHash, length, DEFAULT_CHARSET, chunkSize);
+    }
+
+    public CoordinatorServer(InetAddress bindAddress, int port, String targetHash, int length,
+                             String charset, long chunkSize) {
+        Objects.requireNonNull(targetHash, "targetHash");
+        if (!targetHash.matches("[0-9a-fA-F]{64}")) {
+            throw new IllegalArgumentException("Target hash must be 64 hex characters (SHA-256).");
+        }
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("Port must be between 0 and 65535: " + port);
+        }
+        if (chunkSize <= 0) {
+            throw new IllegalArgumentException("Chunk size must be greater than 0.");
+        }
+        this.bindAddress = bindAddress;
+        this.requestedPort = port;
+        this.targetHash = targetHash.toLowerCase(Locale.ROOT);
+        this.length = length;
+        this.charset = Objects.requireNonNull(charset, "charset");
+        this.chunkSize = chunkSize;
+        KeyspaceManager keyspace = new KeyspaceManager(charset, length);
+        this.totalKeyspace = keyspace.getTotalKeyspace();
+        this.queue = new ChunkQueue(keyspace);
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    public void start() throws IOException {
+        if (server != null) {
+            throw new IllegalStateException("Coordinator already started.");
+        }
+        startNanos = System.nanoTime();
+        server = new TcpServer(bindAddress, requestedPort, new CoordinatorHandler());
+    }
+
+    public int port() {
+        TcpServer current = server;
+        if (current == null) {
+            throw new IllegalStateException("Coordinator not started.");
+        }
+        return current.port();
+    }
+
+    /** Blocks until the job is FOUND, exhausted, or stopped. */
+    public JobResult awaitCompletion() throws InterruptedException {
+        jobFinished.await();
+        return result;
+    }
+
+    /** Returns null on timeout. */
+    public JobResult awaitCompletion(long timeout, TimeUnit unit) throws InterruptedException {
+        return jobFinished.await(timeout, unit) ? result : null;
+    }
+
+    /** Ends the job (if still running) and shuts the TCP server down. Never call from a handler callback. */
+    public void stop() {
+        if (jobCompleted.compareAndSet(false, true)) {
+            result = buildResult(false, null, null, -1, -1);
+            jobFinished.countDown();
+        }
+        if (closed.compareAndSet(false, true)) {
+            TcpServer current = server;
+            if (current != null) {
+                try {
+                    current.close();
+                } catch (IOException e) {
+                    System.err.println("[coordinator] Error closing server: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    @Override
+    public void close() {
+        stop();
+    }
+
+    // ---------------------------------------------------------------- accessors
+
+    public String targetHash() {
+        return targetHash;
+    }
+
+    public long totalKeyspace() {
+        return totalKeyspace;
+    }
+
+    public long chunkSize() {
+        return chunkSize;
+    }
+
+    public WorkerSession session(String workerId) {
+        return sessionsById.get(workerId);
+    }
+
+    public Collection<WorkerSession> sessions() {
+        return List.copyOf(sessionsById.values());
+    }
+
+    // ---------------------------------------------------------------- handler
+
+    private final class CoordinatorHandler implements TcpServer.Handler {
+        @Override
+        public void connected(LineConnection client) {
+            connections.add(client);
+        }
+
+        @Override
+        public void received(LineConnection client, Message message) throws IOException {
+            if (message instanceof Message.Register register) {
+                onRegister(client, register);
+                return;
+            }
+            WorkerSession session = sessionsByConnection.get(client);
+            if (session == null) {
+                throw new IOException("Message " + message.type() + " before REGISTER");
+            }
+            session.touch();
+            if (message instanceof Message.GetChunk) {
+                onGetChunk(client, session);
+            } else if (message instanceof Message.Done done) {
+                onDone(session, done);
+            } else if (message instanceof Message.Found found) {
+                onFound(client, session, found);
+            } else if (message instanceof Message.Heartbeat heartbeat) {
+                session.recordHeartbeat(heartbeat.hashesComputed());
+            } else {
+                System.err.println("[coordinator] Ignoring unexpected " + message.type() + " from "
+                        + session.getWorkerId());
+            }
+        }
+
+        @Override
+        public void disconnected(LineConnection client) {
+            onDisconnected(client);
+        }
+    }
+
+    private void onRegister(LineConnection client, Message.Register register) throws IOException {
+        WorkerSession session = new WorkerSession(register.workerId(), client, register.cores(),
+                register.deviceType());
+        sessionsByConnection.put(client, session);
+        sessionsById.put(session.getWorkerId(), session);
+        System.out.println("[coordinator] Registered " + session.getWorkerId() + " (" + session.getCores()
+                + " cores, " + session.getDeviceType() + ")");
+        if (jobCompleted.get()) {
+            sendFinalReply(client);
+        }
+    }
+
+    private void onGetChunk(LineConnection client, WorkerSession session) throws IOException {
+        if (jobCompleted.get()) {
+            sendFinalReply(client);
+            return;
+        }
+        ChunkTask task = null;
+        boolean exhausted = false;
+        synchronized (lock) {
+            Chunk chunk = queue.getNextChunk(chunkSize);
+            if (chunk != null) {
+                task = lease(chunk, session);
+            } else if (queue.getInFlightCount() > 0) {
+                parked.add(new Parked(client, session));
+            } else {
+                exhausted = true;
+            }
+        }
+        if (task != null) {
+            client.send(new Message.Chunk(task));
+        } else if (exhausted) {
+            client.send(new Message.NoMoreWork());
+            checkExhausted();
+        } else if (jobCompleted.get()) {
+            // Job finished between the check above and parking; make sure this worker is released.
+            sendFinalReply(client);
+        }
+    }
+
+    private void onDone(WorkerSession session, Message.Done done) {
+        boolean valid;
+        synchronized (lock) {
+            Lease lease = leases.get(done.chunkId());
+            valid = lease != null && lease.leaseId() == done.leaseId() && lease.session() == session;
+            if (valid) {
+                leases.remove(done.chunkId());
+                valid = queue.markDone(done.chunkId());
+            }
+        }
+        if (!valid) {
+            System.out.println("[coordinator] Ignoring stale/duplicate DONE for chunk " + done.chunkId()
+                    + " lease " + done.leaseId() + " from " + session.getWorkerId());
+            return;
+        }
+        session.recordDone(done.hashesComputed());
+        checkExhausted();
+    }
+
+    private void onFound(LineConnection client, WorkerSession session, Message.Found found) {
+        String candidate = found.plaintext();
+        boolean matches = candidate.length() == length
+                && KeyspaceConverter.sha256Hex(candidate).equalsIgnoreCase(targetHash);
+        if (!matches) {
+            System.err.println("[coordinator] Rejected FOUND from " + session.getWorkerId()
+                    + ": plaintext does not hash to target.");
+            return;
+        }
+        if (!jobCompleted.compareAndSet(false, true)) {
+            return; // another worker already won
+        }
+        result = buildResult(true, candidate, session.getWorkerId(), found.chunkId(), found.leaseId());
+        System.out.println("[coordinator] FOUND \"" + candidate + "\" by " + session.getWorkerId()
+                + " (chunk " + found.chunkId() + ", lease " + found.leaseId() + ")");
+        broadcast(new Message.Abort(candidate), client);
+        jobFinished.countDown();
+    }
+
+    private void onDisconnected(LineConnection client) {
+        connections.remove(client);
+        WorkerSession session = sessionsByConnection.remove(client);
+        if (session == null) {
+            return;
+        }
+        session.markDisconnected();
+        // The session stays in sessionsById for final accounting and dashboards.
+        System.out.println("[coordinator] Disconnected " + session.getWorkerId());
+        if (jobCompleted.get()) {
+            return;
+        }
+        List<Dispatch> dispatches;
+        synchronized (lock) {
+            parked.removeIf(p -> p.connection() == client);
+            List<Long> owned = new ArrayList<>();
+            for (Map.Entry<Long, Lease> entry : leases.entrySet()) {
+                if (entry.getValue().session() == session) {
+                    owned.add(entry.getKey());
+                }
+            }
+            for (long chunkId : owned) {
+                leases.remove(chunkId);
+                if (queue.requeueChunk(chunkId)) {
+                    System.out.println("[coordinator] Requeued chunk " + chunkId + " from " + session.getWorkerId());
+                }
+            }
+            dispatches = dispatchParkedLocked();
+        }
+        for (Dispatch d : dispatches) {
+            try {
+                d.connection().send(new Message.Chunk(d.task()));
+            } catch (IOException e) {
+                // That worker's own disconnect callback will requeue the chunk.
+            }
+        }
+        checkExhausted();
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private record Dispatch(LineConnection connection, ChunkTask task) {
+    }
+
+    /** Must hold {@code lock}. Hands queued chunks to parked workers. */
+    private List<Dispatch> dispatchParkedLocked() {
+        List<Dispatch> out = new ArrayList<>();
+        while (!parked.isEmpty()) {
+            Chunk chunk = queue.getNextChunk(chunkSize);
+            if (chunk == null) {
+                break;
+            }
+            Parked waiter = parked.poll();
+            out.add(new Dispatch(waiter.connection(), lease(chunk, waiter.session())));
+        }
+        return out;
+    }
+
+    /** Must hold {@code lock}. */
+    private ChunkTask lease(Chunk chunk, WorkerSession session) {
+        long leaseId = nextLeaseId++;
+        leases.put(chunk.getChunkId(), new Lease(leaseId, session));
+        return new ChunkTask(chunk.getChunkId(), leaseId, chunk.getStart(), chunk.getEnd(),
+                targetHash, length, charset);
+    }
+
+    private void checkExhausted() {
+        boolean done;
+        synchronized (lock) {
+            done = queue.isAllDone();
+        }
+        if (done && jobCompleted.compareAndSet(false, true)) {
+            result = buildResult(false, null, null, -1, -1);
+            System.out.println("[coordinator] Keyspace exhausted: NOT_FOUND");
+            broadcast(new Message.NoMoreWork(), null);
+            jobFinished.countDown();
+        }
+    }
+
+    private void sendFinalReply(LineConnection client) throws IOException {
+        JobResult finished = result;
+        if (finished != null && finished.found()) {
+            client.send(new Message.Abort(finished.plaintext()));
+        } else {
+            client.send(new Message.NoMoreWork());
+        }
+    }
+
+    private void broadcast(Message message, LineConnection except) {
+        for (LineConnection connection : connections) {
+            if (connection == except) {
+                continue;
+            }
+            try {
+                connection.send(message);
+            } catch (IOException e) {
+                System.err.println("[coordinator] Broadcast of " + message.type() + " failed: " + e.getMessage());
+            }
+        }
+    }
+
+    private JobResult buildResult(boolean found, String plaintext, String winner, long chunkId, long leaseId) {
+        long hashes = 0;
+        for (WorkerSession s : sessionsById.values()) {
+            hashes += s.effectiveHashesComputed();
+        }
+        int chunks;
+        synchronized (lock) {
+            chunks = queue.getCompletedCount();
+        }
+        long elapsed = startNanos == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        return new JobResult(found, plaintext, winner, chunkId, leaseId, elapsed, hashes, chunks);
+    }
+
+    // ---------------------------------------------------------------- CLI
+
+    private static void printUsage() {
+        System.out.println("Usage: java -cp out coordinator.CoordinatorServer "
+                + "<targetHash> [length] [port] [chunkSize] [charset]");
+        System.out.println("  targetHash SHA-256 hex digest to crack (required)");
+        System.out.println("  length     Plaintext length          (default: " + DEFAULT_LENGTH + ")");
+        System.out.println("  port       TCP port, all interfaces  (default: " + DEFAULT_PORT + ")");
+        System.out.println("  chunkSize  Candidates per chunk      (default: " + DEFAULT_CHUNK_SIZE + ")");
+        System.out.println("  charset    Candidate alphabet        (default: " + DEFAULT_CHARSET + ")");
+    }
+
+    public static void main(String[] args) {
+        if (args.length == 0 || "-h".equals(args[0]) || "--help".equals(args[0])) {
+            printUsage();
+            return;
+        }
+        CoordinatorServer coordinator;
+        try {
+            String hash = args[0];
+            int length = args.length >= 2 ? Integer.parseInt(args[1]) : DEFAULT_LENGTH;
+            int port = args.length >= 3 ? Integer.parseInt(args[2]) : DEFAULT_PORT;
+            long chunk = args.length >= 4 ? Long.parseLong(args[3]) : DEFAULT_CHUNK_SIZE;
+            String charset = args.length >= 5 ? args[4] : DEFAULT_CHARSET;
+            coordinator = new CoordinatorServer(null, port, hash, length, charset, chunk);
+        } catch (IllegalArgumentException | ArithmeticException e) {
+            System.err.println("Invalid arguments: " + e.getMessage());
+            printUsage();
+            System.exit(1);
+            return;
+        }
+
+        Runtime.getRuntime().addShutdownHook(new Thread(coordinator::stop, "coordinator-shutdown-hook"));
+        try {
+            coordinator.start();
+            System.out.println("[coordinator] Listening on port " + coordinator.port());
+            System.out.println("[coordinator] Target hash : " + coordinator.targetHash());
+            System.out.println("[coordinator] Keyspace    : " + coordinator.totalKeyspace() + " candidates");
+            System.out.println("[coordinator] Chunk size  : " + coordinator.chunkSize());
+            JobResult r = coordinator.awaitCompletion();
+            printSummary(r);
+        } catch (IOException e) {
+            System.err.println("Coordinator failed to start: " + e.getMessage());
+            System.exit(1);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            coordinator.close();
+        }
+    }
+
+    private static void printSummary(JobResult r) {
+        double seconds = Math.max(r.elapsedMillis(), 1) / 1000.0;
+        System.out.println("==================== RESULT ====================");
+        if (r.found()) {
+            System.out.println("FOUND     : " + r.plaintext());
+            System.out.println("Winner    : " + r.winnerWorkerId() + " (chunk " + r.winnerChunkId()
+                    + ", lease " + r.winnerLeaseId() + ")");
+        } else {
+            System.out.println("NOT_FOUND");
+        }
+        System.out.println("Elapsed   : " + r.elapsedMillis() + " ms");
+        System.out.println("Hashes    : " + r.totalHashesComputed());
+        System.out.println("Chunks    : " + r.chunksCompleted());
+        System.out.printf("Throughput: %.0f H/s%n", r.totalHashesComputed() / seconds);
+    }
+}

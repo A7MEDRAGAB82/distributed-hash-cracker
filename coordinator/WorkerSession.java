@@ -22,6 +22,7 @@ public final class WorkerSession {
 
     private volatile long lastSeenAtMillis;
     private volatile boolean connected = true;
+    private volatile Status status = Status.ALIVE;
     private final AtomicInteger chunksCompleted = new AtomicInteger();
     private final AtomicLong hashesFromDone = new AtomicLong();
     private final AtomicLong lastHeartbeatHashes = new AtomicLong();
@@ -56,8 +57,28 @@ public final class WorkerSession {
         return Math.max(hashesFromDone.get(), lastHeartbeatHashes.get());
     }
 
-    public void markDisconnected() {
+    public enum Status { ALIVE, DEAD, DISCONNECTED }
+
+    /** Heartbeat timeout: the worker is considered dead (terminal state). */
+    public synchronized void markDead() {
+        status = Status.DEAD;
         connected = false;
+    }
+
+    /** TCP disconnect; does not downgrade an already DEAD session. */
+    public synchronized void markDisconnected() {
+        if (status != Status.DEAD) {
+            status = Status.DISCONNECTED;
+        }
+        connected = false;
+    }
+
+    public Status getStatus() {
+        return status;
+    }
+
+    public boolean isDead() {
+        return status == Status.DEAD;
     }
 
     public String getWorkerId() {

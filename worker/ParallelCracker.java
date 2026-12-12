@@ -53,8 +53,21 @@ public class ParallelCracker {
             int numThreads,
             AtomicBoolean stopFlag,
             LongAdder hashesComputed) {
+        return crack(start, end, targetHashHex, length, charset, numThreads, stopFlag, hashesComputed, null);
+    }
+
+    public Optional<String> crack(
+            long start,
+            long end,
+            String targetHashHex,
+            int length,
+            String charset,
+            int numThreads,
+            AtomicBoolean stopFlag,
+            LongAdder hashesComputed,
+            ExecutorService sharedExecutor) {
         byte[] targetBytes = KeyspaceConverter.sha256HexToBytes(targetHashHex);
-        return crack(start, end, targetBytes, length, charset, numThreads, stopFlag, hashesComputed);
+        return crack(start, end, targetBytes, length, charset, numThreads, stopFlag, hashesComputed, sharedExecutor);
     }
 
     public Optional<String> crack(
@@ -87,6 +100,19 @@ public class ParallelCracker {
             int numThreads,
             AtomicBoolean stopFlag,
             LongAdder hashesComputed) {
+        return crack(start, end, targetHashBytes, length, charset, numThreads, stopFlag, hashesComputed, null);
+    }
+
+    public Optional<String> crack(
+            long start,
+            long end,
+            byte[] targetHashBytes,
+            int length,
+            String charset,
+            int numThreads,
+            AtomicBoolean stopFlag,
+            LongAdder hashesComputed,
+            ExecutorService sharedExecutor) {
         validateInputs(start, end, targetHashBytes, length, charset, numThreads, stopFlag);
 
         long totalCandidates = end - start;
@@ -101,12 +127,16 @@ public class ParallelCracker {
         char[] charsetChars = asciiFastPath ? null : charset.toCharArray();
 
         AtomicReference<String> foundResult = new AtomicReference<>();
-        ExecutorService executor = Executors.newFixedThreadPool(effectiveThreads, createWorkerThreadFactory());
+        boolean ownsExecutor = (sharedExecutor == null);
+        ExecutorService executor = ownsExecutor
+                ? Executors.newFixedThreadPool(effectiveThreads, createWorkerThreadFactory())
+                : sharedExecutor;
         List<Future<?>> futures = new ArrayList<>(effectiveThreads);
 
         long baseSize = totalCandidates / effectiveThreads;
         long remainder = totalCandidates % effectiveThreads;
         long cursor = start;
+        boolean interruptedOrFailed = false;
 
         try {
             for (int t = 0; t < effectiveThreads; t++) {
@@ -130,9 +160,11 @@ public class ParallelCracker {
                 future.get();
             }
         } catch (InterruptedException e) {
+            interruptedOrFailed = true;
             stopFlag.set(true);
             Thread.currentThread().interrupt();
         } catch (ExecutionException e) {
+            interruptedOrFailed = true;
             stopFlag.set(true);
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtimeException) {
@@ -143,7 +175,13 @@ public class ParallelCracker {
             }
             throw new IllegalStateException("Worker thread failed unexpectedly.", cause);
         } finally {
-            shutdownExecutorCleanly(executor, foundResult.get() != null || stopFlag.get());
+            if (ownsExecutor) {
+                shutdownExecutorCleanly(executor, foundResult.get() != null || stopFlag.get());
+            } else if (interruptedOrFailed) {
+                for (Future<?> future : futures) {
+                    future.cancel(true);
+                }
+            }
         }
 
         return Optional.ofNullable(foundResult.get());

@@ -6,7 +6,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -45,9 +44,6 @@ public final class CoordinatorServer implements AutoCloseable {
                             int chunksCompleted) {
     }
 
-    private record Lease(long leaseId, WorkerSession session) {
-    }
-
     private record Parked(LineConnection connection, WorkerSession session) {
     }
 
@@ -61,9 +57,8 @@ public final class CoordinatorServer implements AutoCloseable {
 
     private final ChunkQueue queue;
     private final Object lock = new Object();
-    private final Map<Long, Lease> leases = new HashMap<>();
+    private final LeaseAndHeartbeatTracker tracker;
     private final Deque<Parked> parked = new ArrayDeque<>();
-    private long nextLeaseId = 1;
 
     private final Set<LineConnection> connections = ConcurrentHashMap.newKeySet();
     private final Map<LineConnection, WorkerSession> sessionsByConnection = new ConcurrentHashMap<>();
@@ -82,6 +77,19 @@ public final class CoordinatorServer implements AutoCloseable {
 
     public CoordinatorServer(InetAddress bindAddress, int port, String targetHash, int length,
                              String charset, long chunkSize) {
+        this(bindAddress, port, targetHash, length, charset, chunkSize,
+                LeaseAndHeartbeatTracker.DEFAULT_HEARTBEAT_TIMEOUT_MS,
+                LeaseAndHeartbeatTracker.DEFAULT_LEASE_TIMEOUT_MS,
+                LeaseAndHeartbeatTracker.DEFAULT_CHECK_INTERVAL_MS);
+    }
+
+    public CoordinatorServer(InetAddress bindAddress, int port, String targetHash, int length,
+                             String charset, long chunkSize, long heartbeatTimeoutMs,
+                             long leaseTimeoutMs, long checkIntervalMs) {
+        if (heartbeatTimeoutMs <= 0 || leaseTimeoutMs <= 0 || checkIntervalMs <= 0) {
+            throw new IllegalArgumentException("Timeouts and check interval must be greater than 0.");
+        }
+        this.tracker = new LeaseAndHeartbeatTracker(heartbeatTimeoutMs, leaseTimeoutMs, checkIntervalMs);
         Objects.requireNonNull(targetHash, "targetHash");
         if (!targetHash.matches("[0-9a-fA-F]{64}")) {
             throw new IllegalArgumentException("Target hash must be 64 hex characters (SHA-256).");
@@ -111,6 +119,7 @@ public final class CoordinatorServer implements AutoCloseable {
         }
         startNanos = System.nanoTime();
         server = new TcpServer(bindAddress, requestedPort, new CoordinatorHandler());
+        tracker.start(this::runSweep);
     }
 
     public int port() {
@@ -139,6 +148,7 @@ public final class CoordinatorServer implements AutoCloseable {
             jobFinished.countDown();
         }
         if (closed.compareAndSet(false, true)) {
+            tracker.close();
             TcpServer current = server;
             if (current != null) {
                 try {
@@ -195,6 +205,13 @@ public final class CoordinatorServer implements AutoCloseable {
             if (session == null) {
                 throw new IOException("Message " + message.type() + " before REGISTER");
             }
+            if (session.isDead()) {
+                if (message instanceof Message.Done || message instanceof Message.Found) {
+                    System.out.println("[coordinator] Ignoring " + message.type() + " from DEAD worker "
+                            + session.getWorkerId());
+                }
+                return;
+            }
             session.touch();
             if (message instanceof Message.GetChunk) {
                 onGetChunk(client, session);
@@ -236,6 +253,9 @@ public final class CoordinatorServer implements AutoCloseable {
         ChunkTask task = null;
         boolean exhausted = false;
         synchronized (lock) {
+            if (session.isDead()) {
+                return;
+            }
             Chunk chunk = queue.getNextChunk(chunkSize);
             if (chunk != null) {
                 task = lease(chunk, session);
@@ -259,15 +279,13 @@ public final class CoordinatorServer implements AutoCloseable {
     private void onDone(WorkerSession session, Message.Done done) {
         boolean valid;
         synchronized (lock) {
-            Lease lease = leases.get(done.chunkId());
-            valid = lease != null && lease.leaseId() == done.leaseId() && lease.session() == session;
+            valid = tracker.validateAndComplete(done.chunkId(), done.leaseId(), session);
             if (valid) {
-                leases.remove(done.chunkId());
                 valid = queue.markDone(done.chunkId());
             }
         }
         if (!valid) {
-            System.out.println("[coordinator] Ignoring stale/duplicate DONE for chunk " + done.chunkId()
+            System.out.println("[coordinator] Ignoring stale/expired DONE for chunk " + done.chunkId()
                     + " lease " + done.leaseId() + " from " + session.getWorkerId());
             return;
         }
@@ -276,6 +294,15 @@ public final class CoordinatorServer implements AutoCloseable {
     }
 
     private void onFound(LineConnection client, WorkerSession session, Message.Found found) {
+        boolean active;
+        synchronized (lock) {
+            active = !session.isDead() && tracker.isActive(found.chunkId(), found.leaseId(), session);
+        }
+        if (!active) {
+            System.out.println("[coordinator] Ignoring stale FOUND for chunk " + found.chunkId()
+                    + " lease " + found.leaseId() + " from worker " + session.getWorkerId());
+            return;
+        }
         String candidate = found.plaintext();
         boolean matches = candidate.length() == length
                 && KeyspaceConverter.sha256Hex(candidate).equalsIgnoreCase(targetHash);
@@ -309,14 +336,7 @@ public final class CoordinatorServer implements AutoCloseable {
         List<Dispatch> dispatches;
         synchronized (lock) {
             parked.removeIf(p -> p.connection() == client);
-            List<Long> owned = new ArrayList<>();
-            for (Map.Entry<Long, Lease> entry : leases.entrySet()) {
-                if (entry.getValue().session() == session) {
-                    owned.add(entry.getKey());
-                }
-            }
-            for (long chunkId : owned) {
-                leases.remove(chunkId);
+            for (long chunkId : tracker.revokeAllForWorker(session)) {
                 if (queue.requeueChunk(chunkId)) {
                     System.out.println("[coordinator] Requeued chunk " + chunkId + " from " + session.getWorkerId());
                 }
@@ -347,6 +367,7 @@ public final class CoordinatorServer implements AutoCloseable {
                 break;
             }
             Parked waiter = parked.poll();
+            waiter.session().touch();
             out.add(new Dispatch(waiter.connection(), lease(chunk, waiter.session())));
         }
         return out;
@@ -354,10 +375,63 @@ public final class CoordinatorServer implements AutoCloseable {
 
     /** Must hold {@code lock}. */
     private ChunkTask lease(Chunk chunk, WorkerSession session) {
-        long leaseId = nextLeaseId++;
-        leases.put(chunk.getChunkId(), new Lease(leaseId, session));
+        long leaseId = tracker.issueLease(chunk.getChunkId(), session);
         return new ChunkTask(chunk.getChunkId(), leaseId, chunk.getStart(), chunk.getEnd(),
                 targetHash, length, charset);
+    }
+
+    /** Periodic sweep: heartbeat timeouts (DEAD) and lease expirations. Runs on the tracker thread. */
+    private void runSweep() {
+        if (jobCompleted.get()) {
+            return;
+        }
+        List<Dispatch> dispatches;
+        List<WorkerSession> dead = new ArrayList<>();
+        synchronized (lock) {
+            // Parked workers are idle by design and hold no lease, so they are not liveness-checked.
+            List<WorkerSession> candidates = new ArrayList<>(sessionsByConnection.values());
+            candidates.removeIf(s -> parked.stream().anyMatch(p -> p.session() == s));
+            LeaseAndHeartbeatTracker.Expiry expiry = tracker.findExpired(candidates);
+
+            for (LeaseAndHeartbeatTracker.DeadWorker d : expiry.deadWorkers()) {
+                WorkerSession s = d.session();
+                dead.add(s);
+                connections.remove(s.getConnection());
+                sessionsByConnection.remove(s.getConnection());
+                parked.removeIf(p -> p.session() == s);
+                for (long chunkId : d.chunkIds()) {
+                    if (queue.requeueChunk(chunkId)) {
+                        System.out.println("[coordinator] [DEAD / heartbeat timeout] " + s.getWorkerId()
+                                + ": requeued chunk " + chunkId);
+                    }
+                }
+                if (d.chunkIds().isEmpty()) {
+                    System.out.println("[coordinator] [DEAD / heartbeat timeout] " + s.getWorkerId());
+                }
+            }
+            for (LeaseAndHeartbeatTracker.Lease l : expiry.expiredLeases()) {
+                if (queue.requeueChunk(l.chunkId())) {
+                    System.out.println("[coordinator] [LEASE EXPIRED] chunk " + l.chunkId() + " lease "
+                            + l.leaseId() + " held by " + l.session().getWorkerId() + ": requeued");
+                }
+            }
+            dispatches = dispatchParkedLocked();
+        }
+        for (Dispatch d : dispatches) {
+            try {
+                d.connection().send(new Message.Chunk(d.task()));
+            } catch (IOException e) {
+                // That worker's disconnect/timeout handling will requeue the chunk.
+            }
+        }
+        for (WorkerSession s : dead) {
+            try {
+                s.getConnection().close();
+            } catch (IOException ignored) {
+                // Already closed.
+            }
+        }
+        checkExhausted();
     }
 
     private void checkExhausted() {

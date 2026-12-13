@@ -5,6 +5,8 @@ import java.net.InetAddress;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
@@ -15,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import network.LineConnection;
 import network.TcpServer;
 import protocol.ChunkTask;
@@ -37,6 +40,7 @@ public final class CoordinatorServer implements AutoCloseable {
     public static final int DEFAULT_LENGTH = 5;
     public static final int DEFAULT_PORT = 5000;
     public static final long DEFAULT_CHUNK_SIZE = 1_000_000L;
+    public static final int DEFAULT_DASHBOARD_PORT = 8080;
 
     /** Final outcome of a job. */
     public record JobResult(boolean found, String plaintext, String winnerWorkerId, long winnerChunkId,
@@ -70,6 +74,13 @@ public final class CoordinatorServer implements AutoCloseable {
     private volatile JobResult result;
     private volatile TcpServer server;
     private volatile long startNanos;
+
+    private final AdaptiveChunkSizer adaptiveSizer;
+    private final Map<Long, Long> chunkSizes = new HashMap<>();
+    private final AtomicLong completedCandidates = new AtomicLong();
+    private volatile String jobStatus = "RUNNING";
+    private int dashboardPort = -1;
+    private volatile DashboardServer dashboard;
 
     public CoordinatorServer(int port, String targetHash, int length, long chunkSize) {
         this(null, port, targetHash, length, DEFAULT_CHARSET, chunkSize);
@@ -106,6 +117,7 @@ public final class CoordinatorServer implements AutoCloseable {
         this.length = length;
         this.charset = Objects.requireNonNull(charset, "charset");
         this.chunkSize = chunkSize;
+        this.adaptiveSizer = new AdaptiveChunkSizer(chunkSize);
         KeyspaceManager keyspace = new KeyspaceManager(charset, length);
         this.totalKeyspace = keyspace.getTotalKeyspace();
         this.queue = new ChunkQueue(keyspace);
@@ -120,6 +132,72 @@ public final class CoordinatorServer implements AutoCloseable {
         startNanos = System.nanoTime();
         server = new TcpServer(bindAddress, requestedPort, new CoordinatorHandler());
         tracker.start(this::runSweep);
+        if (dashboardPort >= 0) {
+            try {
+                DashboardServer d = new DashboardServer(bindAddress, dashboardPort, this::getDashboardSnapshot);
+                d.start();
+                dashboard = d;
+            } catch (IOException e) {
+                System.err.println("[coordinator] Dashboard disabled (cannot bind port " + dashboardPort
+                        + "): " + e.getMessage());
+            }
+        }
+    }
+
+    /** Enables the HTTP dashboard (0 = ephemeral port). Must be called before {@link #start()}. */
+    public void enableDashboard(int httpPort) {
+        if (server != null) {
+            throw new IllegalStateException("Enable the dashboard before start().");
+        }
+        if (httpPort < 0 || httpPort > 65535) {
+            throw new IllegalArgumentException("Dashboard port must be between 0 and 65535: " + httpPort);
+        }
+        this.dashboardPort = httpPort;
+    }
+
+    /** Actual dashboard port, or -1 if the dashboard is disabled / not running. */
+    public int dashboardPort() {
+        DashboardServer d = dashboard;
+        return d == null ? -1 : d.port();
+    }
+
+    public DashboardServer.DashboardSnapshot getDashboardSnapshot() {
+        long now = System.currentTimeMillis();
+        JobResult finished = result;
+        List<WorkerSession> all = new ArrayList<>(sessionsById.values());
+        all.sort(Comparator.comparingLong(WorkerSession::getConnectedAtMillis)
+                .thenComparing(WorkerSession::getWorkerId));
+
+        List<DashboardServer.WorkerMetrics> workers = new ArrayList<>();
+        int active = 0;
+        int dead = 0;
+        double liveRate = 0;
+        long effective = 0;
+        for (WorkerSession s : all) {
+            if (s.getStatus() == WorkerSession.Status.ALIVE) {
+                active++;
+                liveRate += s.getLiveHashesPerSec();
+            } else if (s.isDead()) {
+                dead++;
+            }
+            effective += s.effectiveHashesComputed();
+            workers.add(new DashboardServer.WorkerMetrics(s.getWorkerId(), s.getDeviceType().name(),
+                    s.getDisplayStatus(), s.getCores(), s.getCurrentChunkSize(), s.getChunksCompleted(),
+                    s.effectiveHashesComputed(), s.getLiveHashesPerSec(), Math.max(0, now - s.getLastSeenAtMillis()),
+                    s.getLeaseExpirations()));
+        }
+        long elapsed = finished != null ? finished.elapsedMillis()
+                : (startNanos == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+        long completed = Math.min(totalKeyspace, completedCandidates.get());
+        long effectiveCandidates = Math.min(totalKeyspace, effective);
+        double progress = totalKeyspace == 0 ? 0 : Math.min(100.0, completed * 100.0 / totalKeyspace);
+        double average = elapsed > 0 ? effective * 1000.0 / elapsed : 0;
+        double cluster = finished == null ? liveRate : average;
+        return new DashboardServer.DashboardSnapshot(jobStatus, targetHash, length,
+                finished != null && finished.found() ? finished.plaintext() : null,
+                finished != null ? finished.winnerWorkerId() : null,
+                totalKeyspace, completed, effectiveCandidates, progress, queue.getCompletedCount(),
+                queue.getInFlightCount(), chunkSize, elapsed, cluster, average, active, dead, all.size(), workers);
     }
 
     public int port() {
@@ -145,9 +223,14 @@ public final class CoordinatorServer implements AutoCloseable {
     public void stop() {
         if (jobCompleted.compareAndSet(false, true)) {
             result = buildResult(false, null, null, -1, -1, false);
+            jobStatus = "STOPPED";
             jobFinished.countDown();
         }
         if (closed.compareAndSet(false, true)) {
+            DashboardServer d = dashboard;
+            if (d != null) {
+                d.close();
+            }
             tracker.close();
             TcpServer current = server;
             if (current != null) {
@@ -267,7 +350,7 @@ public final class CoordinatorServer implements AutoCloseable {
             if (session.isDead()) {
                 return;
             }
-            Chunk chunk = queue.getNextChunk(chunkSize);
+            Chunk chunk = queue.getNextChunk(adaptiveSizer.chunkSizeFor(session));
             if (chunk != null) {
                 task = lease(chunk, session);
             } else if (queue.getInFlightCount() > 0) {
@@ -293,6 +376,10 @@ public final class CoordinatorServer implements AutoCloseable {
             valid = tracker.validateAndComplete(done.chunkId(), done.leaseId(), session);
             if (valid) {
                 valid = queue.markDone(done.chunkId());
+                Long size = chunkSizes.remove(done.chunkId());
+                if (valid && size != null) {
+                    completedCandidates.addAndGet(size);
+                }
             }
         }
         if (!valid) {
@@ -326,6 +413,7 @@ public final class CoordinatorServer implements AutoCloseable {
             return; // another worker already won
         }
         result = buildResult(true, candidate, session.getWorkerId(), found.chunkId(), found.leaseId(), false);
+        jobStatus = "FOUND";
         System.out.println("[coordinator] FOUND \"" + candidate + "\" by " + session.getWorkerId()
                 + " (chunk " + found.chunkId() + ", lease " + found.leaseId() + ")");
         broadcast(new Message.Abort(candidate), client);
@@ -373,7 +461,8 @@ public final class CoordinatorServer implements AutoCloseable {
     private List<Dispatch> dispatchParkedLocked() {
         List<Dispatch> out = new ArrayList<>();
         while (!parked.isEmpty()) {
-            Chunk chunk = queue.getNextChunk(chunkSize);
+            Parked next = parked.peek();
+            Chunk chunk = queue.getNextChunk(adaptiveSizer.chunkSizeFor(next.session()));
             if (chunk == null) {
                 break;
             }
@@ -387,6 +476,8 @@ public final class CoordinatorServer implements AutoCloseable {
     /** Must hold {@code lock}. */
     private ChunkTask lease(Chunk chunk, WorkerSession session) {
         long leaseId = tracker.issueLease(chunk.getChunkId(), session);
+        chunkSizes.put(chunk.getChunkId(), chunk.getSize());
+        session.recordAssignedChunkSize(chunk.getSize());
         return new ChunkTask(chunk.getChunkId(), leaseId, chunk.getStart(), chunk.getEnd(),
                 targetHash, length, charset);
     }
@@ -421,6 +512,8 @@ public final class CoordinatorServer implements AutoCloseable {
                 }
             }
             for (LeaseAndHeartbeatTracker.Lease l : expiry.expiredLeases()) {
+                adaptiveSizer.recordLeaseExpired(l.session());
+                l.session().recordLeaseExpiration();
                 if (queue.requeueChunk(l.chunkId())) {
                     System.out.println("[coordinator] [LEASE EXPIRED] chunk " + l.chunkId() + " lease "
                             + l.leaseId() + " held by " + l.session().getWorkerId() + ": requeued");
@@ -452,6 +545,7 @@ public final class CoordinatorServer implements AutoCloseable {
         }
         if (done && jobCompleted.compareAndSet(false, true)) {
             result = buildResult(false, null, null, -1, -1, true);
+            jobStatus = "NOT_FOUND";
             System.out.println("[coordinator] Keyspace exhausted: NOT_FOUND");
             broadcast(new Message.NoMoreWork(), null);
             jobFinished.countDown();
@@ -502,12 +596,13 @@ public final class CoordinatorServer implements AutoCloseable {
 
     private static void printUsage() {
         System.out.println("Usage: java -cp out coordinator.CoordinatorServer "
-                + "<targetHash> [length] [port] [chunkSize] [charset]");
+                + "<targetHash> [length] [port] [chunkSize] [charset] [dashboardPort]");
         System.out.println("  targetHash SHA-256 hex digest to crack (required)");
         System.out.println("  length     Plaintext length          (default: " + DEFAULT_LENGTH + ")");
         System.out.println("  port       TCP port, all interfaces  (default: " + DEFAULT_PORT + ")");
         System.out.println("  chunkSize  Candidates per chunk      (default: " + DEFAULT_CHUNK_SIZE + ")");
         System.out.println("  charset    Candidate alphabet        (default: " + DEFAULT_CHARSET + ")");
+        System.out.println("  dashboardPort HTTP dashboard port, -1 disables (default: " + DEFAULT_DASHBOARD_PORT + ")");
     }
 
     public static void main(String[] args) {
@@ -523,6 +618,10 @@ public final class CoordinatorServer implements AutoCloseable {
             long chunk = args.length >= 4 ? Long.parseLong(args[3]) : DEFAULT_CHUNK_SIZE;
             String charset = args.length >= 5 ? args[4] : DEFAULT_CHARSET;
             coordinator = new CoordinatorServer(null, port, hash, length, charset, chunk);
+            int dashboardPort = args.length >= 6 ? Integer.parseInt(args[5]) : DEFAULT_DASHBOARD_PORT;
+            if (dashboardPort >= 0) {
+                coordinator.enableDashboard(dashboardPort);
+            }
         } catch (IllegalArgumentException | ArithmeticException e) {
             System.err.println("Invalid arguments: " + e.getMessage());
             printUsage();
@@ -537,8 +636,15 @@ public final class CoordinatorServer implements AutoCloseable {
             System.out.println("[coordinator] Target hash : " + coordinator.targetHash());
             System.out.println("[coordinator] Keyspace    : " + coordinator.totalKeyspace() + " candidates");
             System.out.println("[coordinator] Chunk size  : " + coordinator.chunkSize());
+            if (coordinator.dashboardPort() >= 0) {
+                System.out.println("[coordinator] Live Dashboard: http://localhost:" + coordinator.dashboardPort());
+            }
             JobResult r = coordinator.awaitCompletion();
             printSummary(r);
+            if (coordinator.dashboardPort() >= 0) {
+                // Give open browser tabs time to fetch the final snapshot and stop polling.
+                Thread.sleep(3_000L);
+            }
         } catch (IOException e) {
             System.err.println("Coordinator failed to start: " + e.getMessage());
             System.exit(1);

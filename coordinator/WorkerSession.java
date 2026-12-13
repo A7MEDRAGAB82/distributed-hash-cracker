@@ -27,6 +27,15 @@ public final class WorkerSession {
     private final AtomicLong hashesFromDone = new AtomicLong();
     private final AtomicLong lastHeartbeatHashes = new AtomicLong();
 
+    private volatile long currentChunkSize;
+    private volatile long chunkAssignedAtMillis;
+    private volatile long lastChunkDurationMs;
+    private volatile double lastChunkHashesPerSec;
+    private volatile double liveHashesPerSec;
+    private volatile int leaseExpirations;
+    private volatile long prevHeartbeatAtMillis;
+    private volatile long prevHeartbeatHashes;
+
     public WorkerSession(String workerId, LineConnection connection, int cores, DeviceType deviceType) {
         this.workerId = Objects.requireNonNull(workerId, "workerId");
         this.connection = Objects.requireNonNull(connection, "connection");
@@ -34,6 +43,7 @@ public final class WorkerSession {
         this.deviceType = Objects.requireNonNull(deviceType, "deviceType");
         this.connectedAtMillis = System.currentTimeMillis();
         this.lastSeenAtMillis = connectedAtMillis;
+        this.prevHeartbeatAtMillis = connectedAtMillis;
     }
 
     public void touch() {
@@ -44,11 +54,75 @@ public final class WorkerSession {
     public void recordDone(long chunkHashes) {
         chunksCompleted.incrementAndGet();
         hashesFromDone.addAndGet(chunkHashes);
+        long assigned = chunkAssignedAtMillis;
+        if (assigned > 0) {
+            long duration = Math.max(1L, System.currentTimeMillis() - assigned);
+            double rate = chunkHashes * 1000.0 / duration;
+            lastChunkDurationMs = duration;
+            lastChunkHashesPerSec = rate;
+            liveHashesPerSec = rate;
+        }
         touch();
+    }
+
+    // ---- live metrics (dashboard / adaptive sizing) ----
+
+    /** Called when a chunk is leased to this worker. */
+    public void recordAssignedChunkSize(long size) {
+        currentChunkSize = size;
+        chunkAssignedAtMillis = System.currentTimeMillis();
+    }
+
+    public synchronized void recordLeaseExpiration() {
+        leaseExpirations++;
+    }
+
+    public long getCurrentChunkSize() {
+        return currentChunkSize;
+    }
+
+    public long getLastChunkDurationMs() {
+        return lastChunkDurationMs;
+    }
+
+    /** Hashes/sec of the last completed chunk (0 if none yet); used by adaptive sizing. */
+    public double getLastChunkHashesPerSec() {
+        return lastChunkHashesPerSec;
+    }
+
+    public int getLeaseExpirations() {
+        return leaseExpirations;
+    }
+
+    /** Recent rate; falls back to total hashes over connected time when no recent rate is known. */
+    public double getLiveHashesPerSec() {
+        double rate = liveHashesPerSec;
+        if (rate > 0) {
+            return rate;
+        }
+        long effective = effectiveHashesComputed();
+        double activeSeconds = (System.currentTimeMillis() - connectedAtMillis) / 1000.0;
+        return effective > 0 && activeSeconds > 0 ? effective / activeSeconds : 0.0;
+    }
+
+    public String getDisplayStatus() {
+        return switch (status) {
+            case ALIVE -> "ACTIVE";
+            case DEAD -> "DEAD";
+            case DISCONNECTED -> "DISCONNECTED";
+        };
     }
 
     /** Overwrites the cumulative heartbeat counter (total since worker start). */
     public void recordHeartbeat(long cumulativeHashes) {
+        long now = System.currentTimeMillis();
+        long elapsed = now - prevHeartbeatAtMillis;
+        long delta = cumulativeHashes - prevHeartbeatHashes;
+        if (elapsed > 0 && delta >= 0) {
+            liveHashesPerSec = delta * 1000.0 / elapsed;
+        }
+        prevHeartbeatAtMillis = now;
+        prevHeartbeatHashes = cumulativeHashes;
         lastHeartbeatHashes.set(cumulativeHashes);
         touch();
     }

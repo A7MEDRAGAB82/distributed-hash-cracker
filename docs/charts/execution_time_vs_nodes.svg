@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="480" viewBox="0 0 840 480">
+  <rect x="1" y="1" width="838" height="478" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="420" y="38" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#0f172a">Execution Time vs. Number of Nodes</text>
+  <text x="420" y="62" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" fill="#475569">Lower is better | Mode: DRY_RUN | Desktop chunk = 1,000,000, Mobile chunk = 100,000</text>
+  <line x1="86" y1="396.0" x2="800" y2="396.0" stroke="#334155" stroke-width="1.5"/>
+  <text x="76" y="400.0" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">0s</text>
+  <line x1="86" y1="336.4" x2="800" y2="336.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="340.4" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">0.3s</text>
+  <line x1="86" y1="276.8" x2="800" y2="276.8" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="280.8" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">0.6s</text>
+  <line x1="86" y1="217.2" x2="800" y2="217.2" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="221.2" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">0.9s</text>
+  <line x1="86" y1="157.6" x2="800" y2="157.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="161.6" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">1.2s</text>
+  <line x1="86" y1="98.0" x2="800" y2="98.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="102.0" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">1.5s</text>
+  <line x1="86" y1="98" x2="86" y2="396" stroke="#334155" stroke-width="1.5"/>
+  <text x="24" y="247" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#334155" transform="rotate(-90 24 247)">Mean Execution Time (seconds)</text>
+  <rect x="125.0" y="158.2" width="48.0" height="237.8" rx="4" fill="#2563eb"/>
+  <text x="149.0" y="152.2" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">1.20s</text>
+  <rect x="181.0" y="224.6" width="48.0" height="171.4" rx="4" fill="#059669"/>
+  <text x="205.0" y="218.6" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">0.86s</text>
+  <rect x="237.0" y="163.2" width="48.0" height="232.8" rx="4" fill="#d97706"/>
+  <text x="261.0" y="157.2" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">1.17s</text>
+  <text x="205.0" y="420" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">1 Node (Desktop)</text>
+  <rect x="363.0" y="247.4" width="48.0" height="148.6" rx="4" fill="#2563eb"/>
+  <text x="387.0" y="241.4" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">0.75s</text>
+  <rect x="419.0" y="292.7" width="48.0" height="103.3" rx="4" fill="#059669"/>
+  <text x="443.0" y="286.7" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">0.52s</text>
+  <rect x="475.0" y="248.7" width="48.0" height="147.3" rx="4" fill="#d97706"/>
+  <text x="499.0" y="242.7" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">0.74s</text>
+  <text x="443.0" y="420" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">2 Nodes (2 Desktop)</text>
+  <rect x="601.0" y="271.1" width="48.0" height="124.9" rx="4" fill="#2563eb"/>
+  <text x="625.0" y="265.1" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">0.63s</text>
+  <rect x="657.0" y="311.9" width="48.0" height="84.1" rx="4" fill="#059669"/>
+  <text x="681.0" y="305.9" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">0.42s</text>
+  <rect x="713.0" y="273.2" width="48.0" height="122.8" rx="4" fill="#d97706"/>
+  <text x="737.0" y="267.2" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#1e293b">0.62s</text>
+  <text x="681.0" y="420" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">3 Nodes (2 Desktop + 1 Mobile)</text>
+  <rect x="106.0" y="441" width="14" height="14" rx="3" fill="#2563eb"/>
+  <text x="126.0" y="452" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" fill="#334155">L=5 Exhaustion (NOT_FOUND)</text>
+  <rect x="341.0" y="441" width="14" height="14" rx="3" fill="#059669"/>
+  <text x="361.0" y="452" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" fill="#334155">L=5 Medium (z9x2a)</text>
+  <rect x="576.0" y="441" width="14" height="14" rx="3" fill="#d97706"/>
+  <text x="596.0" y="452" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" fill="#334155">L=5 Upper (99999)</text>
+</svg>

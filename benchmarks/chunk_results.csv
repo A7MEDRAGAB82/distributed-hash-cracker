@@ -1,0 +1,7 @@
+chunkSize,chunks,elapsedMs,throughputHps,avgChunkMs,avgLostHashes,note
+10000,6047,933.2,64797239,0.31,5000,High TCP/queue overhead (-45% vs peak)
+50000,1210,567.3,106594522,0.94,25000,Mobile-friendly size (-9% vs peak)
+250000,242,529.6,114165640,4.38,125000,Near-peak throughput with fine balance
+1000000,61,528.7,114367353,17.33,500000,Recommended Desktop/LAN default (97.3% peak)
+5000000,13,514.5,117533228,79.15,2500000,Peak raw speed but 5x crash recompute cost
+10000000,7,518.2,116693387,148.05,5000000,Tail imbalance & high crash/straggler risk

@@ -144,7 +144,7 @@ public final class CoordinatorServer implements AutoCloseable {
     /** Ends the job (if still running) and shuts the TCP server down. Never call from a handler callback. */
     public void stop() {
         if (jobCompleted.compareAndSet(false, true)) {
-            result = buildResult(false, null, null, -1, -1);
+            result = buildResult(false, null, null, -1, -1, false);
             jobFinished.countDown();
         }
         if (closed.compareAndSet(false, true)) {
@@ -177,6 +177,17 @@ public final class CoordinatorServer implements AutoCloseable {
 
     public long chunkSize() {
         return chunkSize;
+    }
+
+    /** Number of chunk leases currently held by the given worker (0 if unknown). */
+    public int activeLeaseCount(String workerId) {
+        WorkerSession s = sessionsById.get(workerId);
+        if (s == null) {
+            return 0;
+        }
+        synchronized (lock) {
+            return tracker.leaseCountFor(s);
+        }
     }
 
     public WorkerSession session(String workerId) {
@@ -314,7 +325,7 @@ public final class CoordinatorServer implements AutoCloseable {
         if (!jobCompleted.compareAndSet(false, true)) {
             return; // another worker already won
         }
-        result = buildResult(true, candidate, session.getWorkerId(), found.chunkId(), found.leaseId());
+        result = buildResult(true, candidate, session.getWorkerId(), found.chunkId(), found.leaseId(), false);
         System.out.println("[coordinator] FOUND \"" + candidate + "\" by " + session.getWorkerId()
                 + " (chunk " + found.chunkId() + ", lease " + found.leaseId() + ")");
         broadcast(new Message.Abort(candidate), client);
@@ -440,7 +451,7 @@ public final class CoordinatorServer implements AutoCloseable {
             done = queue.isAllDone();
         }
         if (done && jobCompleted.compareAndSet(false, true)) {
-            result = buildResult(false, null, null, -1, -1);
+            result = buildResult(false, null, null, -1, -1, true);
             System.out.println("[coordinator] Keyspace exhausted: NOT_FOUND");
             broadcast(new Message.NoMoreWork(), null);
             jobFinished.countDown();
@@ -469,10 +480,15 @@ public final class CoordinatorServer implements AutoCloseable {
         }
     }
 
-    private JobResult buildResult(boolean found, String plaintext, String winner, long chunkId, long leaseId) {
+    /**
+     * After exhaustion every chunk is DONE exactly once, so the sum of validated DONE deltas is the exact
+     * keyspace coverage; heartbeat totals would also count partial work lost with crashed workers.
+     */
+    private JobResult buildResult(boolean found, String plaintext, String winner, long chunkId, long leaseId,
+                                  boolean exhausted) {
         long hashes = 0;
         for (WorkerSession s : sessionsById.values()) {
-            hashes += s.effectiveHashesComputed();
+            hashes += exhausted ? s.getHashesFromDone() : s.effectiveHashesComputed();
         }
         int chunks;
         synchronized (lock) {

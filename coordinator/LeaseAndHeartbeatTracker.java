@@ -94,6 +94,16 @@ public final class LeaseAndHeartbeatTracker implements AutoCloseable {
         return revoked;
     }
 
+    public synchronized int leaseCountFor(WorkerSession session) {
+        int n = 0;
+        for (Lease lease : leases.values()) {
+            if (lease.session() == session) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     public synchronized int activeLeaseCount() {
         return leases.size();
     }

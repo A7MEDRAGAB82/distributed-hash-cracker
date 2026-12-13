@@ -25,6 +25,7 @@ public class WorkerNodeTest {
         testFoundAcrossMultipleChunks();
         testMidChunkAbortUnderOneSecond();
         testUnexpectedServerDisconnectMidChunk();
+        testPeriodicHeartbeatsDuringLongChunk();
         testZeroLeakedWorkerThreads();
         System.out.println("\nALL WORKER NODE TESTS PASSED!");
     }
@@ -202,14 +203,71 @@ public class WorkerNodeTest {
         }
     }
 
+    private static void testPeriodicHeartbeatsDuringLongChunk() throws Exception {
+        List<Message.Heartbeat> heartbeats = new CopyOnWriteArrayList<>();
+        AtomicReference<LineConnection> workerConnection = new AtomicReference<>();
+        CountDownLatch threeHeartbeats = new CountDownLatch(3);
+
+        TcpServer.Handler handler = (client, message) -> {
+            if (message instanceof Message.GetChunk) {
+                workerConnection.set(client);
+                client.send(new Message.Chunk(
+                        new ChunkTask(777L, 99L, 0L, FULL_L6_KEYSPACE, HASH_UNMATCHABLE, 6, CHARSET)));
+            } else if (message instanceof Message.Heartbeat hb) {
+                heartbeats.add(hb);
+                threeHeartbeats.countDown();
+            }
+        };
+
+        try (TcpServer server = new TcpServer(InetAddress.getByName("127.0.0.1"), 0, handler)) {
+            WorkerNode worker = new WorkerNode("127.0.0.1", server.port(), "worker-hb-live", 4,
+                    DeviceType.DESKTOP, 60L);
+            AtomicReference<Throwable> workerError = new AtomicReference<>();
+            Thread workerThread = new Thread(() -> {
+                try {
+                    worker.run();
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            }, "test-hb-runner");
+            workerThread.start();
+
+            assertTrue(threeHeartbeats.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for periodic HEARTBEAT frames from WorkerNode");
+
+            long abortSentAt = System.nanoTime();
+            workerConnection.get().send(new Message.Abort("stop-hb"));
+            workerThread.join(3000);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - abortSentAt);
+
+            assertTrue(!workerThread.isAlive(), "Worker thread did not exit after ABORT");
+            assertEquals(null, workerError.get(), "Worker threw unexpected exception during heartbeat run");
+            assertTrue(elapsedMs < 1000L, "Expected ABORT shutdown < 1000 ms, took " + elapsedMs + " ms");
+            assertTrue(heartbeats.size() >= 3, "Expected at least 3 heartbeats");
+
+            long prev = -1L;
+            for (Message.Heartbeat hb : heartbeats) {
+                assertEquals("worker-hb-live", hb.workerId(), "Unexpected workerId in heartbeat");
+                assertTrue(hb.hashesComputed() >= prev, "Heartbeat hashesComputed must be non-decreasing");
+                prev = hb.hashesComputed();
+            }
+            assertTrue(heartbeats.get(heartbeats.size() - 1).hashesComputed() > 0L,
+                    "Expected positive cumulative hashesComputed in heartbeats");
+            System.out.println("[PASS] WorkerNode periodic HEARTBEAT (" + heartbeats.size()
+                    + " frames, last=" + prev + " hashes) + ABORT stop in " + elapsedMs + " ms");
+        }
+    }
+
     private static void testZeroLeakedWorkerThreads() {
         for (Thread thread : Thread.getAllStackTraces().keySet()) {
             String name = thread.getName();
-            if (name.startsWith("worker-reader-") || name.startsWith("cracker-worker-")) {
+            if (name.startsWith("worker-reader-")
+                    || name.startsWith("cracker-worker-")
+                    || name.startsWith("worker-heartbeat-")) {
                 throw new AssertionError("Leaked worker thread still alive: " + name);
             }
         }
-        System.out.println("[PASS] Zero leaked reader or cracker threads across all runs");
+        System.out.println("[PASS] Zero leaked reader, cracker, or heartbeat threads across all runs");
     }
 
     private static void waitForHashingProgress(WorkerNode worker) throws InterruptedException {

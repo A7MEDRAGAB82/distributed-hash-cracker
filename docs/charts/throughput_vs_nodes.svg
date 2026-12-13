@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="480" viewBox="0 0 840 480">
+  <rect x="1" y="1" width="838" height="478" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="420" y="38" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#0f172a">Aggregate Cluster Throughput vs. Number of Nodes</text>
+  <text x="420" y="62" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" fill="#475569">Higher is better | Workload: Full L=5 Exhaustion (60,466,176 hashes) | Mode: DRY_RUN</text>
+  <line x1="86" y1="402.0" x2="800" y2="402.0" stroke="#334155" stroke-width="1.5"/>
+  <text x="76" y="406.0" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">0M</text>
+  <line x1="86" y1="341.2" x2="800" y2="341.2" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="345.2" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">24M</text>
+  <line x1="86" y1="280.4" x2="800" y2="280.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="284.4" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">48M</text>
+  <line x1="86" y1="219.6" x2="800" y2="219.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="223.6" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">72M</text>
+  <line x1="86" y1="158.8" x2="800" y2="158.8" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="162.8" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">96M</text>
+  <line x1="86" y1="98.0" x2="800" y2="98.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="102.0" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">120M</text>
+  <line x1="86" y1="98" x2="86" y2="402" stroke="#334155" stroke-width="1.5"/>
+  <text x="24" y="250" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#334155" transform="rotate(-90 24 250)">Aggregate Throughput (Million Hashes/sec)</text>
+  <rect x="150.0" y="274.0" width="110.0" height="128.0" rx="6" fill="#3b82f6"/>
+  <text x="205.0" y="264.0" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">50.51 MH/s</text>
+  <text x="205.0" y="426" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">1 Node (Desktop)</text>
+  <text x="205.0" y="444" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#64748b">4 threads | Speedup 1.00x</text>
+  <rect x="388.0" y="197.2" width="110.0" height="204.8" rx="6" fill="#2563eb"/>
+  <text x="443.0" y="187.2" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">80.84 MH/s</text>
+  <text x="443.0" y="426" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">2 Nodes (2 Desktop)</text>
+  <text x="443.0" y="444" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#64748b">8 threads | Speedup 1.60x</text>
+  <rect x="626.0" y="158.3" width="110.0" height="243.7" rx="6" fill="#059669"/>
+  <text x="681.0" y="148.3" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">96.18 MH/s</text>
+  <text x="681.0" y="426" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">3 Nodes (2 Desktop + 1 Mobile)</text>
+  <text x="681.0" y="444" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#64748b">10 threads | Speedup 1.90x</text>
+</svg>

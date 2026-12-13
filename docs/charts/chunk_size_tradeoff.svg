@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="480" viewBox="0 0 840 480">
+  <rect x="1" y="1" width="838" height="478" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="420" y="38" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="19" font-weight="700" fill="#0f172a">Chunk Size Trade-off: Throughput vs. Granularity (P3-2)</text>
+  <text x="420" y="62" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" fill="#475569">Full L=5 Exhaustion (60,466,176 hashes) | Sweet Spot = 1,000,000 (97.3% peak, low crash loss)</text>
+  <line x1="86" y1="392.0" x2="800" y2="392.0" stroke="#334155" stroke-width="1.5"/>
+  <text x="76" y="396.0" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">0M</text>
+  <line x1="86" y1="333.2" x2="800" y2="333.2" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="337.2" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">30M</text>
+  <line x1="86" y1="274.4" x2="800" y2="274.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="278.4" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">60M</text>
+  <line x1="86" y1="215.6" x2="800" y2="215.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="219.6" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">90M</text>
+  <line x1="86" y1="156.8" x2="800" y2="156.8" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="160.8" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">120M</text>
+  <line x1="86" y1="98.0" x2="800" y2="98.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="76" y="102.0" text-anchor="end" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#475569">150M</text>
+  <line x1="86" y1="98" x2="86" y2="392" stroke="#334155" stroke-width="1.5"/>
+  <text x="24" y="245" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#334155" transform="rotate(-90 24 245)">Throughput (Million Hashes/sec)</text>
+  <rect x="111.0" y="265.0" width="69.0" height="127.0" rx="5" fill="#dc2626"/>
+  <text x="145.5" y="257.0" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#0f172a">64.8M</text>
+  <text x="145.5" y="414" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">10K</text>
+  <text x="145.5" y="430" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="10" fill="#64748b">6047 chunks</text>
+  <rect x="230.0" y="183.1" width="69.0" height="208.9" rx="5" fill="#3b82f6"/>
+  <text x="264.5" y="175.1" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#0f172a">106.6M</text>
+  <text x="264.5" y="414" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">50K</text>
+  <text x="264.5" y="430" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="10" fill="#64748b">1210 chunks</text>
+  <rect x="349.0" y="168.2" width="69.0" height="223.8" rx="5" fill="#3b82f6"/>
+  <text x="383.5" y="160.2" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#0f172a">114.2M</text>
+  <text x="383.5" y="414" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">250K</text>
+  <text x="383.5" y="430" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="10" fill="#64748b">242 chunks</text>
+  <rect x="468.0" y="167.8" width="69.0" height="224.2" rx="5" fill="#059669"/>
+  <text x="502.5" y="159.8" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#0f172a">114.4M</text>
+  <text x="502.5" y="144.8" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#047857">Default</text>
+  <text x="502.5" y="414" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">1M</text>
+  <text x="502.5" y="430" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="10" fill="#64748b">61 chunks</text>
+  <rect x="587.0" y="161.6" width="69.0" height="230.4" rx="5" fill="#d97706"/>
+  <text x="621.5" y="153.6" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#0f172a">117.5M</text>
+  <text x="621.5" y="414" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">5M</text>
+  <text x="621.5" y="430" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="10" fill="#64748b">13 chunks</text>
+  <rect x="706.0" y="163.3" width="69.0" height="228.7" rx="5" fill="#d97706"/>
+  <text x="740.5" y="155.3" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#0f172a">116.7M</text>
+  <text x="740.5" y="414" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="12" font-weight="600" fill="#0f172a">10M</text>
+  <text x="740.5" y="430" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="10" fill="#64748b">7 chunks</text>
+  <rect x="96" y="448" width="12" height="12" rx="3" fill="#dc2626"/>
+  <text x="113" y="458" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#334155">High TCP overhead</text>
+  <rect x="266" y="448" width="12" height="12" rx="3" fill="#3b82f6"/>
+  <text x="283" y="458" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#334155">Balanced / Mobile</text>
+  <rect x="436" y="448" width="12" height="12" rx="3" fill="#059669"/>
+  <text x="453" y="458" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#334155">Recommended Default (1M)</text>
+  <rect x="641" y="448" width="12" height="12" rx="3" fill="#d97706"/>
+  <text x="658" y="458" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="11" fill="#334155">High crash/straggler risk</text>
+</svg>

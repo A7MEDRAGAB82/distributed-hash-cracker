@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import network.HeartbeatSender;
 import network.TcpClient;
 import protocol.ChunkTask;
 import protocol.DeviceType;
@@ -23,6 +24,7 @@ import protocol.Message;
 public class WorkerNode {
     public static final String DEFAULT_HOST = "127.0.0.1";
     public static final int DEFAULT_PORT = 5000;
+    public static final long DEFAULT_HEARTBEAT_INTERVAL_MS = HeartbeatSender.DEFAULT_INTERVAL_MS;
     private static final long SHUTDOWN_TIMEOUT_SECONDS = 5L;
 
     private final String host;
@@ -30,6 +32,7 @@ public class WorkerNode {
     private final String workerId;
     private final int numThreads;
     private final DeviceType deviceType;
+    private final long heartbeatIntervalMs;
 
     private final ParallelCracker cracker = new ParallelCracker();
     private final AtomicBoolean stopFlag = new AtomicBoolean(false);
@@ -42,13 +45,19 @@ public class WorkerNode {
     private volatile TcpClient activeClient;
     private volatile String foundPlaintext;
     private volatile String abortedPlaintext;
+    private volatile long abortReceivedNanos;
     private volatile int chunksCompleted;
 
     public WorkerNode(String host, int port, String workerId, int numThreads) {
-        this(host, port, workerId, numThreads, DeviceType.DESKTOP);
+        this(host, port, workerId, numThreads, DeviceType.DESKTOP, DEFAULT_HEARTBEAT_INTERVAL_MS);
     }
 
     public WorkerNode(String host, int port, String workerId, int numThreads, DeviceType deviceType) {
+        this(host, port, workerId, numThreads, deviceType, DEFAULT_HEARTBEAT_INTERVAL_MS);
+    }
+
+    public WorkerNode(String host, int port, String workerId, int numThreads,
+                      DeviceType deviceType, long heartbeatIntervalMs) {
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("Coordinator host must not be blank.");
         }
@@ -64,16 +73,21 @@ public class WorkerNode {
         if (numThreads <= 0) {
             throw new IllegalArgumentException("Thread count must be greater than 0: " + numThreads);
         }
+        if (heartbeatIntervalMs <= 0L) {
+            throw new IllegalArgumentException("Heartbeat interval must be greater than 0: " + heartbeatIntervalMs);
+        }
         this.host = host;
         this.port = port;
         this.workerId = workerId;
         this.numThreads = numThreads;
         this.deviceType = Objects.requireNonNull(deviceType, "deviceType");
+        this.heartbeatIntervalMs = heartbeatIntervalMs;
     }
 
     public void run() throws IOException {
         ExecutorService crackerPool = Executors.newFixedThreadPool(numThreads, createCrackerThreadFactory());
         TcpClient client = null;
+        HeartbeatSender heartbeatSender = null;
         Thread readerThread = null;
 
         try {
@@ -90,15 +104,27 @@ public class WorkerNode {
             System.out.println("[" + workerId + "] Registered with coordinator at "
                     + host + ":" + port + " (" + numThreads + " threads, " + deviceType + ")");
 
-            // Heartbeat sender (P2-3) can be started right here using workerId and totalHashesComputed.
+            heartbeatSender = new HeartbeatSender(
+                    client, workerId, totalHashesComputed::sum, heartbeatIntervalMs);
+            heartbeatSender.start();
+
             runWorkLoop(client, crackerPool);
         } finally {
             closing.set(true);
             stopFlag.set(true);
             activeClient = null;
             closeQuietly(client);
+            if (heartbeatSender != null) {
+                heartbeatSender.close();
+            }
             joinQuietly(readerThread);
             shutdownExecutorCleanly(crackerPool);
+            if (abortReceivedNanos > 0L) {
+                long stopMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - abortReceivedNanos);
+                System.out.println("[" + workerId + "] Stopped cleanly after ABORT in " + stopMs
+                        + " ms (totalHashes=" + totalHashesComputed.sum()
+                        + ", chunksCompleted=" + chunksCompleted + ").");
+            }
         }
     }
 
@@ -189,6 +215,7 @@ public class WorkerNode {
 
                 if (message instanceof Message.Abort abortMessage) {
                     // Flip stopFlag right on the reader thread so active cracking stops immediately.
+                    abortReceivedNanos = System.nanoTime();
                     abortedPlaintext = abortMessage.plaintext();
                     aborted.set(true);
                     stopFlag.set(true);

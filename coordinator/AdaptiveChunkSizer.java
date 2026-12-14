@@ -50,6 +50,26 @@ public final class AdaptiveChunkSizer {
         return computeChunkSize(session);
     }
 
+    /**
+     * Smaller adaptive chunk sizing for browser JS WebWorker mobile clients (base / 20, clamped to 50,000).
+     */
+    public long browserMobileChunkSizeFor(WorkerSession session) {
+        long browserCap = Math.min(50_000L, Math.max(1L,
+                baseChunkSize >= 20L ? baseChunkSize / 20L : baseChunkSize));
+        if (baseChunkSize > 1) {
+            browserCap = Math.min(browserCap, baseChunkSize - 1);
+        }
+        long floor = Math.min(Math.min(5_000L, browserCap), minChunkSize);
+        long cap = Math.max(floor, Math.min(browserCap, capOverrides.getOrDefault(session, browserCap)));
+
+        double hps = session.getLastChunkHashesPerSec();
+        if (hps > 0 && cap / hps * 1000.0 > targetChunkDurationMs) {
+            long desired = (long) (hps * (targetChunkDurationMs / 1000.0));
+            return Math.max(floor, Math.min(cap, desired));
+        }
+        return cap;
+    }
+
     public long computeChunkSize(WorkerSession session) {
         long deviceCap = deviceCap(session);
         long floor = Math.min(minChunkSize, deviceCap);

@@ -63,6 +63,10 @@ public final class LineConnection implements AutoCloseable {
         return failure;
     }
 
+    public String remoteIp() {
+        return socket.getInetAddress() != null ? socket.getInetAddress().getHostAddress() : "unknown";
+    }
+
     @Override
     public void close() throws IOException {
         // Closing the socket also unblocks a concurrent read or write.

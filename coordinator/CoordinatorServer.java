@@ -67,13 +67,15 @@ public final class CoordinatorServer implements AutoCloseable {
     private final Set<LineConnection> connections = ConcurrentHashMap.newKeySet();
     private final Map<LineConnection, WorkerSession> sessionsByConnection = new ConcurrentHashMap<>();
     private final Map<String, WorkerSession> sessionsById = new ConcurrentHashMap<>();
+    private final Set<WorkerSession> mobileSessions = ConcurrentHashMap.newKeySet();
+    private final AtomicLong mobileSeq = new AtomicLong();
 
     private final CountDownLatch jobFinished = new CountDownLatch(1);
     private final AtomicBoolean jobCompleted = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile JobResult result;
     private volatile TcpServer server;
-    private volatile long startNanos;
+    private final AtomicLong workStartedAtNanos = new AtomicLong(0L);
 
     private final AdaptiveChunkSizer adaptiveSizer;
     private final Map<Long, Long> chunkSizes = new HashMap<>();
@@ -129,12 +131,12 @@ public final class CoordinatorServer implements AutoCloseable {
         if (server != null) {
             throw new IllegalStateException("Coordinator already started.");
         }
-        startNanos = System.nanoTime();
         server = new TcpServer(bindAddress, requestedPort, new CoordinatorHandler());
         tracker.start(this::runSweep);
         if (dashboardPort >= 0) {
             try {
-                DashboardServer d = new DashboardServer(bindAddress, dashboardPort, this::getDashboardSnapshot);
+                DashboardServer d = new DashboardServer(bindAddress, dashboardPort,
+                        this::getDashboardSnapshot, new MobileHandler());
                 d.start();
                 dashboard = d;
             } catch (IOException e) {
@@ -184,14 +186,13 @@ public final class CoordinatorServer implements AutoCloseable {
             workers.add(new DashboardServer.WorkerMetrics(s.getWorkerId(), s.getDeviceType().name(),
                     s.getDisplayStatus(), s.getCores(), s.getCurrentChunkSize(), s.getChunksCompleted(),
                     s.effectiveHashesComputed(), s.getLiveHashesPerSec(), Math.max(0, now - s.getLastSeenAtMillis()),
-                    s.getLeaseExpirations()));
+                    s.getLeaseExpirations(), s.getRemoteIp()));
         }
-        long elapsed = finished != null ? finished.elapsedMillis()
-                : (startNanos == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+        long elapsed = finished != null ? finished.elapsedMillis() : elapsedWorkMillis();
         long completed = Math.min(totalKeyspace, completedCandidates.get());
         long effectiveCandidates = Math.min(totalKeyspace, effective);
         double progress = totalKeyspace == 0 ? 0 : Math.min(100.0, completed * 100.0 / totalKeyspace);
-        double average = elapsed > 0 ? effective * 1000.0 / elapsed : 0;
+        double average = elapsed > 0 ? effective * 1000.0 / elapsed : 0.0;
         double cluster = finished == null ? liveRate : average;
         return new DashboardServer.DashboardSnapshot(jobStatus, targetHash, length,
                 finished != null && finished.found() ? finished.plaintext() : null,
@@ -336,6 +337,8 @@ public final class CoordinatorServer implements AutoCloseable {
                 + " cores, " + session.getDeviceType() + ")");
         if (jobCompleted.get()) {
             sendFinalReply(client);
+        } else {
+            markWorkStarted();
         }
     }
 
@@ -475,6 +478,7 @@ public final class CoordinatorServer implements AutoCloseable {
 
     /** Must hold {@code lock}. */
     private ChunkTask lease(Chunk chunk, WorkerSession session) {
+        markWorkStarted();
         long leaseId = tracker.issueLease(chunk.getChunkId(), session);
         chunkSizes.put(chunk.getChunkId(), chunk.getSize());
         session.recordAssignedChunkSize(chunk.getSize());
@@ -493,14 +497,19 @@ public final class CoordinatorServer implements AutoCloseable {
             // Parked workers are idle by design and hold no lease, so they are not liveness-checked.
             List<WorkerSession> candidates = new ArrayList<>(sessionsByConnection.values());
             candidates.removeIf(s -> parked.stream().anyMatch(p -> p.session() == s));
+            candidates.addAll(mobileSessions);
             LeaseAndHeartbeatTracker.Expiry expiry = tracker.findExpired(candidates);
 
             for (LeaseAndHeartbeatTracker.DeadWorker d : expiry.deadWorkers()) {
                 WorkerSession s = d.session();
                 dead.add(s);
-                connections.remove(s.getConnection());
-                sessionsByConnection.remove(s.getConnection());
-                parked.removeIf(p -> p.session() == s);
+                if (s.getConnection() != null) {
+                    connections.remove(s.getConnection());
+                    sessionsByConnection.remove(s.getConnection());
+                    parked.removeIf(p -> p.session() == s);
+                } else {
+                    mobileSessions.remove(s);
+                }
                 for (long chunkId : d.chunkIds()) {
                     if (queue.requeueChunk(chunkId)) {
                         System.out.println("[coordinator] [DEAD / heartbeat timeout] " + s.getWorkerId()
@@ -529,10 +538,12 @@ public final class CoordinatorServer implements AutoCloseable {
             }
         }
         for (WorkerSession s : dead) {
-            try {
-                s.getConnection().close();
-            } catch (IOException ignored) {
-                // Already closed.
+            if (s.getConnection() != null) {
+                try {
+                    s.getConnection().close();
+                } catch (IOException ignored) {
+                    // Already closed.
+                }
             }
         }
         checkExhausted();
@@ -588,8 +599,203 @@ public final class CoordinatorServer implements AutoCloseable {
         synchronized (lock) {
             chunks = queue.getCompletedCount();
         }
-        long elapsed = startNanos == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        long elapsed = elapsedWorkMillis();
         return new JobResult(found, plaintext, winner, chunkId, leaseId, elapsed, hashes, chunks);
+    }
+
+    private void markWorkStarted() {
+        if (workStartedAtNanos.get() == 0L) {
+            long now = System.nanoTime();
+            if (now == 0L) {
+                now = 1L;
+            }
+            workStartedAtNanos.compareAndSet(0L, now);
+        }
+    }
+
+    private long elapsedWorkMillis() {
+        long started = workStartedAtNanos.get();
+        return started == 0L ? 0L : Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+    }
+
+    // ---------------------------------------------------------------- mobile HTTP API
+
+    private final class MobileHandler implements DashboardServer.MobileWorkerApi {
+        @Override
+        public DashboardServer.MobileRegisterResponse register(String remoteIp, int cores, String requestedWorkerId) {
+            String workerId = (requestedWorkerId != null && !requestedWorkerId.isBlank())
+                    ? requestedWorkerId.trim()
+                    : "mobile-web-" + mobileSeq.incrementAndGet();
+            WorkerSession session = new WorkerSession(workerId, remoteIp, Math.max(1, cores),
+                    protocol.DeviceType.MOBILE);
+            sessionsById.put(workerId, session);
+            if (!jobCompleted.get()) {
+                mobileSessions.add(session);
+                markWorkStarted();
+            } else {
+                session.markDisconnected();
+            }
+            System.out.println("[coordinator] Registered mobile browser worker " + workerId
+                    + " (" + session.getCores() + " WebWorkers, IP " + session.getRemoteIp() + ")");
+            JobResult finished = result;
+            return new DashboardServer.MobileRegisterResponse(workerId, targetHash, charset, length, jobStatus,
+                    finished != null && finished.found() ? finished.plaintext() : null);
+        }
+
+        @Override
+        public DashboardServer.MobileChunkResponse nextChunk(String workerId, long chunkId, long leaseId,
+                                                             String chunkResult, String plaintext,
+                                                             long hashesDone, long durationMs) {
+            WorkerSession session = sessionsById.get(workerId);
+            if (session == null || session.isDead()) {
+                JobResult finished = result;
+                return new DashboardServer.MobileChunkResponse("ABORT", null, jobStatus,
+                        finished != null && finished.found() ? finished.plaintext() : null, 0);
+            }
+            session.touch();
+
+            if (chunkId >= 0 && leaseId >= 0 && chunkResult != null && !chunkResult.isBlank()) {
+                if ("FOUND".equalsIgnoreCase(chunkResult) && plaintext != null) {
+                    handleMobileFound(session, chunkId, leaseId, plaintext, hashesDone);
+                } else if ("NOT_FOUND".equalsIgnoreCase(chunkResult) || "DONE".equalsIgnoreCase(chunkResult)) {
+                    handleMobileDone(session, chunkId, leaseId, hashesDone, durationMs);
+                }
+            }
+
+            if (jobCompleted.get()) {
+                JobResult finished = result;
+                return new DashboardServer.MobileChunkResponse("ABORT", null, jobStatus,
+                        finished != null && finished.found() ? finished.plaintext() : null, 0);
+            }
+
+            ChunkTask task = null;
+            boolean waitForInFlight = false;
+            synchronized (lock) {
+                if (session.isDead() || !session.isConnected()) {
+                    JobResult finished = result;
+                    return new DashboardServer.MobileChunkResponse("ABORT", null, jobStatus,
+                            finished != null && finished.found() ? finished.plaintext() : null, 0);
+                }
+                long sized = adaptiveSizer.browserMobileChunkSizeFor(session);
+                Chunk chunk = queue.getNextChunk(sized);
+                if (chunk != null) {
+                    task = lease(chunk, session);
+                } else if (queue.getInFlightCount() > 0) {
+                    waitForInFlight = true;
+                }
+            }
+
+            if (task != null) {
+                return new DashboardServer.MobileChunkResponse("CHUNK", task, jobStatus, null, 0);
+            }
+            if (waitForInFlight) {
+                return new DashboardServer.MobileChunkResponse("WAIT", null, jobStatus, null, 300);
+            }
+            checkExhausted();
+            JobResult finished = result;
+            return new DashboardServer.MobileChunkResponse("ABORT", null, jobStatus,
+                    finished != null && finished.found() ? finished.plaintext() : null, 0);
+        }
+
+        @Override
+        public DashboardServer.MobileStatusResponse status(String workerId) {
+            if (workerId != null && !workerId.isBlank()) {
+                WorkerSession session = sessionsById.get(workerId);
+                if (session != null && !session.isDead() && session.isConnected()) {
+                    session.touch();
+                }
+            }
+            JobResult finished = result;
+            return new DashboardServer.MobileStatusResponse(jobStatus,
+                    finished != null && finished.found() ? finished.plaintext() : null);
+        }
+
+        @Override
+        public void stop(String workerId) {
+            WorkerSession session = sessionsById.get(workerId);
+            if (session == null) {
+                return;
+            }
+            mobileSessions.remove(session);
+            session.markDisconnected();
+            System.out.println("[coordinator] Disconnected mobile browser worker " + workerId);
+            if (jobCompleted.get()) {
+                return;
+            }
+            List<Dispatch> dispatches;
+            synchronized (lock) {
+                for (long chunkId : tracker.revokeAllForWorker(session)) {
+                    if (queue.requeueChunk(chunkId)) {
+                        System.out.println("[coordinator] Requeued chunk " + chunkId + " from " + workerId);
+                    }
+                }
+                dispatches = dispatchParkedLocked();
+            }
+            for (Dispatch d : dispatches) {
+                try {
+                    d.connection().send(new Message.Chunk(d.task()));
+                } catch (IOException ignored) {
+                    // That worker's own disconnect handling will requeue the chunk.
+                }
+            }
+            checkExhausted();
+        }
+    }
+
+    private void handleMobileDone(WorkerSession session, long chunkId, long leaseId,
+                                  long hashesDone, long durationMs) {
+        boolean valid;
+        Long size = null;
+        synchronized (lock) {
+            valid = tracker.validateAndComplete(chunkId, leaseId, session);
+            if (valid) {
+                valid = queue.markDone(chunkId);
+                size = chunkSizes.remove(chunkId);
+                if (valid && size != null) {
+                    completedCandidates.addAndGet(size);
+                }
+            }
+        }
+        if (!valid) {
+            System.out.println("[coordinator] Ignoring stale/expired mobile DONE for chunk " + chunkId
+                    + " lease " + leaseId + " from " + session.getWorkerId());
+            return;
+        }
+        long reported = hashesDone > 0 ? hashesDone : (size != null ? size : 0L);
+        session.recordDone(reported, durationMs);
+        checkExhausted();
+    }
+
+    private void handleMobileFound(WorkerSession session, long chunkId, long leaseId,
+                                   String candidate, long hashesDone) {
+        boolean active;
+        synchronized (lock) {
+            active = !session.isDead() && tracker.isActive(chunkId, leaseId, session);
+        }
+        if (!active) {
+            System.out.println("[coordinator] Ignoring stale mobile FOUND for chunk " + chunkId
+                    + " lease " + leaseId + " from " + session.getWorkerId());
+            return;
+        }
+        boolean matches = candidate.length() == length
+                && KeyspaceConverter.sha256Hex(candidate).equalsIgnoreCase(targetHash);
+        if (!matches) {
+            System.err.println("[coordinator] Rejected mobile FOUND from " + session.getWorkerId()
+                    + ": plaintext does not hash to target.");
+            return;
+        }
+        if (hashesDone > 0) {
+            session.recordHeartbeat(session.getHashesFromDone() + hashesDone);
+        }
+        if (!jobCompleted.compareAndSet(false, true)) {
+            return;
+        }
+        result = buildResult(true, candidate, session.getWorkerId(), chunkId, leaseId, false);
+        jobStatus = "FOUND";
+        System.out.println("[coordinator] FOUND \"" + candidate + "\" by " + session.getWorkerId()
+                + " (chunk " + chunkId + ", lease " + leaseId + ")");
+        broadcast(new Message.Abort(candidate), null);
+        jobFinished.countDown();
     }
 
     // ---------------------------------------------------------------- CLI
@@ -638,6 +844,7 @@ public final class CoordinatorServer implements AutoCloseable {
             System.out.println("[coordinator] Chunk size  : " + coordinator.chunkSize());
             if (coordinator.dashboardPort() >= 0) {
                 System.out.println("[coordinator] Live Dashboard: http://localhost:" + coordinator.dashboardPort());
+                System.out.println("[coordinator] Mobile Worker : http://localhost:" + coordinator.dashboardPort() + "/mobile");
             }
             JobResult r = coordinator.awaitCompletion();
             printSummary(r);
@@ -656,7 +863,9 @@ public final class CoordinatorServer implements AutoCloseable {
     }
 
     private static void printSummary(JobResult r) {
-        double seconds = Math.max(r.elapsedMillis(), 1) / 1000.0;
+        double throughput = r.totalHashesComputed() > 0
+                ? r.totalHashesComputed() / (Math.max(r.elapsedMillis(), 1L) / 1000.0)
+                : 0.0;
         System.out.println("==================== RESULT ====================");
         if (r.found()) {
             System.out.println("FOUND     : " + r.plaintext());
@@ -668,6 +877,6 @@ public final class CoordinatorServer implements AutoCloseable {
         System.out.println("Elapsed   : " + r.elapsedMillis() + " ms");
         System.out.println("Hashes    : " + r.totalHashesComputed());
         System.out.println("Chunks    : " + r.chunksCompleted());
-        System.out.printf("Throughput: %.0f H/s%n", r.totalHashesComputed() / seconds);
+        System.out.printf("Throughput: %.0f H/s%n", throughput);
     }
 }

@@ -68,6 +68,8 @@ public class DashboardAndAdaptiveSizingTest {
         testMobileGetsSmallerChunks();
         testSlowWorkersShrink();
         testDashboardEndpoints();
+        testBrowserMobileEndpointsAndIp();
+        testElapsedExcludesIdleWaitBeforeFirstWorker();
         testNoLeakedThreads();
         System.out.println("All DashboardAndAdaptiveSizingTest suites passed.");
     }
@@ -96,6 +98,15 @@ public class DashboardAndAdaptiveSizingTest {
                 HttpResponse.BodyHandlers.ofString());
         status[0] = r.statusCode();
         contentType[0] = r.headers().firstValue("Content-Type").orElse("");
+        return r.body();
+    }
+
+    private static String postJson(HttpClient http, String url, String body, int[] status) throws Exception {
+        HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(url))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
+        status[0] = r.statusCode();
         return r.body();
     }
 
@@ -188,6 +199,7 @@ public class DashboardAndAdaptiveSizingTest {
                     check(!page.contains("http://") && !page.contains("https://"), "page must not use external links");
                     check(page.contains("clearInterval(timer)") && page.contains("m.status !== 'RUNNING'"),
                             "page must stop polling on terminal status");
+                    check(page.contains("<th>IP</th>"), "dashboard table must have IP column");
                     get(http, base + "/nope", type, status);
                     check(status[0] == 404, "unknown path should be 404");
 
@@ -202,6 +214,7 @@ public class DashboardAndAdaptiveSizingTest {
                             + "\"cores\":4,\"currentChunkSize\":100000,"), "mobile worker entry wrong: " + json);
                     check(json.contains("\"workerId\":\"d1\",\"deviceType\":\"DESKTOP\",\"status\":\"ACTIVE\","
                             + "\"cores\":8,\"currentChunkSize\":1000000,"), "desktop worker entry wrong: " + json);
+                    check(json.contains("\"ip\":\"127.0.0.1\""), "TCP worker IP missing: " + json);
                     check(json.contains("\"workerId\":\"s1\",\"deviceType\":\"DESKTOP\",\"status\":\"DEAD\""),
                             "dead worker entry wrong: " + json);
 
@@ -230,6 +243,132 @@ public class DashboardAndAdaptiveSizingTest {
             }
         }
         System.out.println("[PASS] Test 3: dashboard HTML + JSON (ACTIVE/DEAD/MOBILE/DESKTOP, chunk sizes, FOUND, progress)");
+    }
+
+    private static void testBrowserMobileEndpointsAndIp() throws Exception {
+        String plaintext = "aaaaa";
+        String hash = KeyspaceConverter.sha256Hex(plaintext);
+        try (CoordinatorServer c = new CoordinatorServer(LOOPBACK, 0, hash, 5, CHARSET, BASE, 2_000, 10_000, 50)) {
+            c.enableDashboard(0);
+            c.start();
+            HttpClient http = HttpClient.newHttpClient();
+            String base = "http://127.0.0.1:" + c.dashboardPort();
+            String[] type = new String[1];
+            int[] status = new int[1];
+
+            // 1. GET /mobile serves clean Pure-JS WebWorker page (no crypto.subtle, no external links).
+            String mobileHtml = get(http, base + "/mobile", type, status);
+            check(status[0] == 200 && type[0].startsWith("text/html"), "GET /mobile -> " + status[0]);
+            check(mobileHtml.contains("Join Cluster") && mobileHtml.contains("new Worker(")
+                    && mobileHtml.contains("w.terminate()") && mobileHtml.contains("300"),
+                    "mobile page missing required WebWorker / abort controls");
+            check(!mobileHtml.contains("crypto.subtle"), "mobile page must NOT use crypto.subtle");
+            check(!mobileHtml.contains("http://") && !mobileHtml.contains("https://"),
+                    "mobile page must not use external links");
+
+            // 2. Register mobile HTTP worker + connect a TCP desktop worker to verify ABORT broadcast.
+            try (TcpClient tcp = register(c, "tcp-desk", 4, DeviceType.DESKTOP)) {
+                String regJson = postJson(http, base + "/api/mobile/register", "{\"cores\":2}", status);
+                check(status[0] == 200, "register status " + status[0]);
+                var reg = DashboardServer.parseFlatJson(regJson);
+                String workerId = reg.get("workerId");
+                check(workerId != null && workerId.startsWith("mobile-web-"), "bad workerId: " + regJson);
+                check(hash.equals(reg.get("targetHash")) && CHARSET.equals(reg.get("charset"))
+                        && "5".equals(reg.get("length")), "register payload mismatch: " + regJson);
+
+                // 3. Verify mobile HTTP worker appears in /api/metrics with MOBILE + remote IP.
+                String metrics = get(http, base + "/api/metrics", type, status);
+                check(metrics.contains("\"workerId\":\"" + workerId + "\",\"deviceType\":\"MOBILE\""),
+                        "mobile worker missing in metrics: " + metrics);
+                check(metrics.contains("\"ip\":\"127.0.0.1\""), "mobile IP missing in metrics: " + metrics);
+
+                // 4. Pull first small adaptive chunk (1_000_000 / 20 = 50_000).
+                String c1Json = postJson(http, base + "/api/mobile/chunk",
+                        "{\"workerId\":\"" + workerId + "\"}", status);
+                check(status[0] == 200, "chunk 1 status " + status[0]);
+                var c1 = DashboardServer.parseFlatJson(c1Json);
+                check("CHUNK".equals(c1.get("action")), "expected CHUNK, got " + c1Json);
+                long start1 = Long.parseLong(c1.get("start"));
+                long end1 = Long.parseLong(c1.get("end"));
+                check(end1 - start1 == 50_000L, "browser mobile chunk size = " + (end1 - start1));
+
+                // 5. Status is RUNNING while active.
+                String st1 = get(http, base + "/api/mobile/status?workerId=" + workerId, type, status);
+                check(status[0] == 200 && st1.contains("\"status\":\"RUNNING\""), "expected RUNNING, got " + st1);
+
+                // 6. Report NOT_FOUND on chunk 0 and pull chunk 1.
+                String c2Json = postJson(http, base + "/api/mobile/chunk",
+                        "{\"workerId\":\"" + workerId + "\",\"chunkId\":" + c1.get("chunkId")
+                                + ",\"leaseId\":" + c1.get("leaseId")
+                                + ",\"result\":\"NOT_FOUND\",\"hashesDone\":50000,\"durationMs\":500}",
+                        status);
+                var c2 = DashboardServer.parseFlatJson(c2Json);
+                check("CHUNK".equals(c2.get("action")), "expected 2nd CHUNK, got " + c2Json);
+                check(c.session(workerId).getChunksCompleted() == 1, "mobile chunk completion not recorded");
+
+                // 7. Report FOUND on chunk 1 -> job completes, TCP worker gets ABORT, mobile gets ABORT.
+                String doneJson = postJson(http, base + "/api/mobile/chunk",
+                        "{\"workerId\":\"" + workerId + "\",\"chunkId\":" + c2.get("chunkId")
+                                + ",\"leaseId\":" + c2.get("leaseId")
+                                + ",\"result\":\"FOUND\",\"plaintext\":\"" + plaintext
+                                + "\",\"hashesDone\":1000,\"durationMs\":20}",
+                        status);
+                check(doneJson.contains("\"action\":\"ABORT\"") && doneJson.contains("\"status\":\"FOUND\""),
+                        "expected ABORT/FOUND, got " + doneJson);
+
+                CoordinatorServer.JobResult r = c.awaitCompletion(10, TimeUnit.SECONDS);
+                check(r != null && r.found() && plaintext.equals(r.plaintext())
+                        && workerId.equals(r.winnerWorkerId()), "job result mismatch: " + r);
+
+                Message tcpAbort = tcp.receive();
+                check(tcpAbort instanceof Message.Abort a && plaintext.equals(a.plaintext()),
+                        "TCP worker did not receive ABORT after mobile FOUND: " + tcpAbort);
+
+                String st2 = get(http, base + "/api/mobile/status", type, status);
+                check(st2.contains("\"status\":\"FOUND\"") && st2.contains("\"plaintext\":\"aaaaa\""),
+                        "status after FOUND: " + st2);
+            }
+        }
+        System.out.println("[PASS] Test 4: browser /mobile page, Pure-JS SHA-256, adaptive 50k chunks, IP column, FOUND/ABORT");
+    }
+
+    private static void testElapsedExcludesIdleWaitBeforeFirstWorker() throws Exception {
+        String plaintext = "aaaaa";
+        String hash = KeyspaceConverter.sha256Hex(plaintext);
+
+        // Case 1: Stop before any worker ever joins -> elapsedMillis == 0.
+        try (CoordinatorServer idleOnly = new CoordinatorServer(LOOPBACK, 0, hash, 5, CHARSET, BASE)) {
+            idleOnly.start();
+            Thread.sleep(150);
+            idleOnly.stop();
+            CoordinatorServer.JobResult r = idleOnly.awaitCompletion(5, TimeUnit.SECONDS);
+            check(r != null && r.elapsedMillis() == 0, "expected 0 ms with no workers, got " + r);
+        }
+
+        // Case 2: Sleep 450 ms idle before first worker connects -> elapsed stays 0 while idle and excludes the wait.
+        try (CoordinatorServer c = new CoordinatorServer(LOOPBACK, 0, hash, 5, CHARSET, BASE)) {
+            c.enableDashboard(0);
+            c.start();
+            HttpClient http = HttpClient.newHttpClient();
+            String metricsUrl = "http://127.0.0.1:" + c.dashboardPort() + "/api/metrics";
+            String[] type = new String[1];
+            int[] status = new int[1];
+
+            Thread.sleep(450);
+            String beforeJson = get(http, metricsUrl, type, status);
+            check(status[0] == 200, "metrics status " + status[0]);
+            check(beforeJson.contains("\"elapsedMillis\":0,"), "idle elapsed must be 0: " + beforeJson);
+            check(beforeJson.contains("\"averageHashesPerSec\":0.0,"), "idle avg must be 0.0: " + beforeJson);
+
+            try (TcpClient w = register(c, "late-worker", 2, DeviceType.DESKTOP)) {
+                ChunkTask t = request(w, "late-worker");
+                w.send(new Message.Found("late-worker", t.chunkId(), t.leaseId(), plaintext));
+                CoordinatorServer.JobResult r = c.awaitCompletion(5, TimeUnit.SECONDS);
+                check(r != null && r.found(), "expected FOUND");
+                check(r.elapsedMillis() < 350, "idle 450ms wait polluted elapsedMillis: " + r.elapsedMillis());
+            }
+        }
+        System.out.println("[PASS] Test 5: elapsed timer excludes idle wait before first worker (and 0 ms if none join)");
     }
 
     private static void testNoLeakedThreads() throws Exception {

@@ -16,6 +16,7 @@ import protocol.DeviceType;
 public final class WorkerSession {
     private final String workerId;
     private final LineConnection connection;
+    private final String remoteIp;
     private final int cores;
     private final DeviceType deviceType;
     private final long connectedAtMillis;
@@ -39,6 +40,19 @@ public final class WorkerSession {
     public WorkerSession(String workerId, LineConnection connection, int cores, DeviceType deviceType) {
         this.workerId = Objects.requireNonNull(workerId, "workerId");
         this.connection = Objects.requireNonNull(connection, "connection");
+        this.remoteIp = connection.remoteIp();
+        this.cores = cores;
+        this.deviceType = Objects.requireNonNull(deviceType, "deviceType");
+        this.connectedAtMillis = System.currentTimeMillis();
+        this.lastSeenAtMillis = connectedAtMillis;
+        this.prevHeartbeatAtMillis = connectedAtMillis;
+    }
+
+    /** Creates a session for an HTTP/browser worker without a persistent TCP socket. */
+    public WorkerSession(String workerId, String remoteIp, int cores, DeviceType deviceType) {
+        this.workerId = Objects.requireNonNull(workerId, "workerId");
+        this.connection = null;
+        this.remoteIp = (remoteIp == null || remoteIp.isBlank()) ? "unknown" : remoteIp;
         this.cores = cores;
         this.deviceType = Objects.requireNonNull(deviceType, "deviceType");
         this.connectedAtMillis = System.currentTimeMillis();
@@ -52,11 +66,17 @@ public final class WorkerSession {
 
     /** Records one completed chunk; {@code chunkHashes} is the delta for that single chunk. */
     public void recordDone(long chunkHashes) {
+        long assigned = chunkAssignedAtMillis;
+        long duration = assigned > 0 ? Math.max(1L, System.currentTimeMillis() - assigned) : 0L;
+        recordDone(chunkHashes, duration);
+    }
+
+    /** Records one completed chunk with an explicit duration in milliseconds (for concurrent HTTP workers). */
+    public void recordDone(long chunkHashes, long durationMs) {
         chunksCompleted.incrementAndGet();
         hashesFromDone.addAndGet(chunkHashes);
-        long assigned = chunkAssignedAtMillis;
-        if (assigned > 0) {
-            long duration = Math.max(1L, System.currentTimeMillis() - assigned);
+        if (durationMs > 0) {
+            long duration = Math.max(1L, durationMs);
             double rate = chunkHashes * 1000.0 / duration;
             lastChunkDurationMs = duration;
             lastChunkHashesPerSec = rate;
@@ -161,6 +181,10 @@ public final class WorkerSession {
 
     public LineConnection getConnection() {
         return connection;
+    }
+
+    public String getRemoteIp() {
+        return remoteIp;
     }
 
     public int getCores() {
